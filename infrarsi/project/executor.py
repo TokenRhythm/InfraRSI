@@ -34,8 +34,11 @@ STAMPED = re.compile(r'^\d+\.\d+\t')            # a line the remote stamper wrot
 # Windows outlived its finished job by 30 minutes); the job's own lines are stamped, so they never match it
 END_MARK = '__infrarsi_exit__'
 # a host's GPUs before / after a run (other jobs on them contaminate the measurement: H2b arm B) and its links
+# (temperature last: a power-capped GPU clocks lower as it heats, so a run on a GPU that has cooled while idle is
+# faster than the same run on a warm one - the runner warms the GPUs before a timed run, ProjectRunner._warm)
 SMI_QUERY = ('nvidia-smi --query-gpu=index,uuid,memory.used,utilization.gpu,persistence_mode,'
-             'ecc.errors.uncorrected.volatile.total --format=csv,noheader,nounits 2>/dev/null; echo __apps__; '
+             'ecc.errors.uncorrected.volatile.total,temperature.gpu --format=csv,noheader,nounits 2>/dev/null; '
+             'echo __apps__; '
              'nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader,nounits 2>/dev/null')
 # the job's links, read on node 0 in the job's own context (its tree, launch.env and the knobs' env, launch.setup) by
 # a short probe right before the reference run - outside the run, its timeout and its accounting
@@ -50,15 +53,16 @@ def _num(s: str):
 
 def parse_smi(text: str | None, devices=None) -> dict | None:
     """One host's SMI_QUERY output, restricted to the job's GPUs (`devices`: a set of indices or of GPU-uuid prefixes;
-    None: all) -> {'gpus': [{index, uuid, mem_used_mib, util, persistence, ecc}], 'apps': n, 'apps_mib'} (the processes
-    on those GPUs); None when nvidia-smi printed nothing (no NVIDIA GPU, no driver)."""
+    None: all) -> {'gpus': [{index, uuid, mem_used_mib, util, persistence, ecc, temp}], 'apps': n, 'apps_mib'} (the
+    processes on those GPUs; temp in degrees C, None when not reported); None when nvidia-smi printed nothing (no
+    NVIDIA GPU, no driver)."""
     head, _, apps = (text or '').partition('__apps__')
     every = []
     for line in head.strip().splitlines():
         f = [x.strip() for x in line.split(',')]
         if len(f) >= 6 and f[0].isdigit():
             every.append({'index': int(f[0]), 'uuid': f[1], 'mem_used_mib': _num(f[2]), 'util': _num(f[3]),
-                          'persistence': f[4], 'ecc': _num(f[5])})
+                          'persistence': f[4], 'ecc': _num(f[5]), 'temp': _num(f[6]) if len(f) >= 7 else None})
     if not every:
         return None
     gpus = [g for g in every if devices is None or g['index'] in devices

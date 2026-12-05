@@ -10,6 +10,15 @@ Command placeholders: {python} {config} {args} {steps} {gpus} {nodes} {run_dir} 
 hosts {node_rank} {nnodes} {master_addr}. kw: candidate_id, steps (default workload.steps), window, extra_args
 (appended to {args}, e.g. the checkpoint save/resume arguments), ckpt_dir (shared by a save and a resume run),
 wall_cap (seconds), stop (early-stop predicate over the stamped lines).
+A timed run on NVIDIA GPUs starts on warm GPUs: a power-capped GPU clocks lower as it heats, and one that cooled while
+the search waited (an LLM request, the user) ran the same job 1.3 to 2.2 % faster than when warm (an A100 80GB PCIe,
+42 -> 65 C in the cold run, 63 -> 69 C in the next: 0.8996 against 0.9144 s per update) - more than the gains a
+promotion resolves, and one such run as the doctor's repeat made the measured noise 1.28 % on a node whose repeats
+agreed within 0.1 %. So when the GPUs are cooler than at the end of the recent timed runs (or no run came before),
+the reference configuration runs untimed first until their temperature stops rising (ProjectRunner._warm;
+INFRARSI_NO_WARMUP=1 turns it off). Warming only to the recent runs' end temperature is not enough: that reading is
+taken after the job exits, a few degrees below the timed updates' (a screen after 5 idle minutes, warmed to 59 C in
+45 s, ran 0.44 % fast; warmed until flat, 91 s to 62 C, the reference ran within 0.14 % of the next warm run).
 """
 from __future__ import annotations
 
@@ -18,6 +27,7 @@ import os
 import re
 import shutil
 import socket
+import statistics
 import time
 from pathlib import Path
 
@@ -41,6 +51,13 @@ MODULES = 'modules'                       # D7: the reference run's directory of
 MEMPEAK_RE = re.compile(r'^mempeak\s+(\d+(?:\.\d+)?)\s*$', re.M)
 LINKBENCH, LINKBENCH_PORT = '_infrarsi_linkbench.py', 29561
 FATAL_GRACE_S = 120.0                     # a run that logged a fatal line and made no update for this long is stopped
+UNWARMED = ('warmup', 'profile', 'save', 'resume')   # runs whose step time no comparison reads: no warm-up before them
+
+
+def coolest(snap: list | None) -> float | None:
+    """The lowest temperature (C) over the job's GPUs on every host of a gpu_state snapshot; None without one."""
+    ts = [g['temp'] for h in snap or [] if h for g in h['gpus'] if g.get('temp') is not None]
+    return min(ts) if ts else None
 
 
 def fatal_grace_s() -> float:
@@ -129,6 +146,11 @@ class ProjectRunner:
     memory_peaks = True                     # D3: every run's processes keep their peak memory (observation only)
     infra_retry_waits = (15.0, 60.0)        # a transport failure is tried again after these pauses, then raised
     own_wait_s, own_poll_s = 300.0, 10.0    # how long the job's GPUs may take to be free of the run's own processes
+    warm_slack_c = 2.0                      # GPUs within this many degrees of the recent runs' end temperature are warm
+    warm_max_s = 240.0                      # the longest warm-up before one timed run
+    warm_min_s, warm_plateau_s, warm_plateau_c = 60.0, 30.0, 1.0   # a warm-up ends once the temperature rose at most
+    warm_poll_s = 5.0                       # 1 C in 30 s, after a minute at least; looked at every 5 s
+    clock = staticmethod(time.monotonic)    # the warm-up's clock (a test's own)
 
     def __init__(self, project: Project, *, out_dir, executor=None, log=None, keep_trees: bool = False, skip=None):
         self.project = project
@@ -145,6 +167,7 @@ class ProjectRunner:
         self.keep_trees = keep_trees
         self.attempts: list[dict] = []
         self.link: dict = {}                      # node 0's fabric as the last reference / doctor run's shell saw it
+        self.hot: list[float] = []                # the job's GPUs' temperature at the end of the recent timed runs
 
     def describe(self) -> dict:
         return {'kind': type(self).__name__, 'project': self.project.name, 'executor': self.executor.describe()}
@@ -293,6 +316,7 @@ class ProjectRunner:
         waits = list(self.infra_retry_waits)
         tries, lost_s = 0, 0.0                    # lost_s: wall time of executions the transport cut off (GPUs may have run)
         probe_s = 0.0                             # the link probes' wall time: not the job's
+        warm, warm_s = None, 0.0                  # the warm-up before this run (_warm) and its wall time: not the job's
         before = None                             # other jobs on the GPUs before / after: a contaminated measurement
         cut_off = False                           # an execution the transport cut off (not a failed copy): it may run on
         watch = None                              # the fatal-line watch of the last execution
@@ -351,6 +375,12 @@ class ProjectRunner:
                 stop = _either(stop, watch)
                 self.log(f'{run_id}/{cid}: {purpose} -> {cmd}')
                 before = self.gpu_state(vis) if look else None   # after the copy, right before this attempt starts
+                if before and not tries and purpose not in UNWARMED and not k:   # a timed full run: on warm GPUs
+                    w0 = time.perf_counter()
+                    warm = self._warm(task, vis, run_id, cid, purpose, before)
+                    warm_s += time.perf_counter() - w0
+                    if warm:
+                        before = self.gpu_state(vis)      # the look right before the run itself
                 if cut_off and ex.gpu_contention(before, 'before'):   # the attempt the transport cut off may still run
                     before = self._until_free(vis, before, f'{run_id}/{cid}: {purpose}: the cut-off attempt')
                 t_exec = time.perf_counter()
@@ -388,6 +418,9 @@ class ProjectRunner:
                 time.sleep(3)                     # utilisation covers the last second (ours) and memory frees late: look again
                 settled = self.gpu_state(vis)
         gpu_warn = ex.gpu_contention(before, 'before') + ex.gpu_contention(settled, 'after')
+        if (purpose not in UNWARMED and not k and res['exit_code'] == 0 and not res.get('stopped')
+                and coolest(after) is not None):          # how warm the GPUs are at the end of a full timed run
+            self.hot = (self.hot + [coolest(after)])[-5:]
         ecc = ex.ecc_errors(before, after)        # the first look after the run: a failed second look does not hide it
         if gpu_warn or ecc:
             self.log(f'{run_id}/{cid}: ' + '; '.join((['GPUs not free: ' + '; '.join(gpu_warn)] if gpu_warn else []) + ecc))
@@ -454,6 +487,8 @@ class ProjectRunner:
             b0 = time.perf_counter()
             self.bench_links(rel=rel, adir=adir, env=env, setup=setup)
             bench_s = time.perf_counter() - b0
+        if warm:
+            ev['warmup'] = warm
         if before is not None or after is not None:
             ev['gpu_check'] = {'contention': gpu_warn, 'ecc': ecc, 'persistence_off': any(
                 g['persistence'] == 'Disabled' for h in before or after or [] if h for g in h['gpus'])}
@@ -469,11 +504,12 @@ class ProjectRunner:
                    'evidence': ev, 'valid': ok, 'invalid_reasons': reasons,
                    'step_time': {'mean_window_max_rank_s': t if ok else None},
                    'metric': {'name': 'step_time_s', 'value': t if ok else None, 'direction': 'min'},
-                   'phases': {'materialize': round(t1 - t0, 3), 'run': round(t2 - t1 - probe_s, 3),
+                   'phases': {'materialize': round(t1 - t0, 3), 'run': round(t2 - t1 - probe_s - warm_s, 3),
                               **({'link_probe': round(probe_s, 3)} if probe_s else {}),
+                              **({'warmup': round(warm_s, 3)} if warm_s else {}),
                               **({'link_bench': round(bench_s, 3)} if bench_s else {}),
                               'total': round(time.perf_counter() - t0, 3)},
-                   'cost': {'gpu_seconds': round(p.world * (res['wall_s'] + lost_s), 3),
+                   'cost': {'gpu_seconds': round(p.world * (res['wall_s'] + lost_s) + (warm or {}).get('gpu_seconds', 0), 3),
                             'wall_seconds': round(time.perf_counter() - t0, 3),
                             'accounting_complete': not lost_s},   # a cut-off execution is charged by its wall time
                    'log': str(adir / 'train.log'),          # node 0: the launch output (Megatron's argument dump)
@@ -493,6 +529,53 @@ class ProjectRunner:
         else:
             self.log(f'{run_id}/{cid}: {purpose} exit={res["exit_code"]} step_time={t}')
         return receipt
+
+    def _warm(self, task, vis, run_id: str, cid: str, purpose: str, snap: list) -> dict | None:
+        """Warm the job's GPUs before a timed run: when they are cooler than the median end temperature of the recent
+        timed runs (less warm_slack_c), or no timed run came before, the reference configuration runs untimed (purpose
+        'warmup') until their temperature stops rising (warm_plateau_c in warm_plateau_s, after warm_min_s), at most
+        warm_max_s in all. None when the GPUs are warm already or their temperature cannot be read (no nvidia-smi,
+        srun, Windows, MIG): the run then starts as before. The warm-up's GPU time is charged to the run it precedes."""
+        if os.environ.get('INFRARSI_NO_WARMUP'):
+            return None
+        t = coolest(snap)                         # the look before the run
+        if t is None:
+            return None
+        recent = round(statistics.median(self.hot), 1) if self.hot else None
+        if recent is not None and t >= recent - self.warm_slack_c:
+            return None
+        t0 = self.clock()
+        seen: list[tuple[float, float]] = []      # (time, temperature) while warming
+        state = {'looked': 0.0, 'warm': False}
+
+        def warm_enough(rows) -> bool:
+            now = self.clock()
+            if now - state['looked'] < self.warm_poll_s:
+                return False
+            state['looked'] = now
+            tt = coolest(self.gpu_state(vis))
+            if tt is None:
+                return False
+            seen.append((now, tt))
+            if now - t0 >= self.warm_min_s:
+                old = [x for x in seen if x[0] <= now - self.warm_plateau_s]
+                state['warm'] = bool(old) and tt - old[-1][1] <= self.warm_plateau_c
+            return state['warm']
+        info = {'before': purpose, 'temp_before_c': t, 'recent_end_c': recent, 'passes': 0, 'gpu_seconds': 0.0}
+        self.log(f'{run_id}/{cid}: the GPUs are at {t:.0f} C' + (f', the recent runs ended at {recent:.0f} C'
+                 if recent is not None else ' with no recent run to compare with') + ': warming them up first')
+        while not state['warm'] and self.clock() - t0 < self.warm_max_s:
+            r = self.run(task, self.project.reference_config(), None, 'warmup', run_id, candidate_id=f'{cid}-warmup',
+                         stop=warm_enough, wall_cap=max(30.0, self.warm_max_s - (self.clock() - t0)))
+            info['passes'] += 1
+            info['gpu_seconds'] += (r.get('cost') or {}).get('gpu_seconds', 0.0)
+            if not state['warm'] and not ((r.get('evidence') or {}).get('exit_code') == 0):
+                break                             # the reference failed or timed out: warming ends here
+        info.update(seconds=round(self.clock() - t0, 1), warm=state['warm'],
+                    temp_after_c=seen[-1][1] if seen else None, gpu_seconds=round(info['gpu_seconds'], 3))
+        self.log(f'{run_id}/{cid}: warm-up ' + ('done' if state['warm'] else 'ended before the temperature was flat')
+                 + f' after {info["seconds"]:.0f} s ({info["temp_after_c"]} C)')
+        return info
 
     def memory_peak(self, d: str) -> float | None:
         """D3: an execution's peak reserved GPU memory (GiB) - the maximum over the files its processes wrote in `d`
